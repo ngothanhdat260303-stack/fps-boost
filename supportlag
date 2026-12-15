@@ -1,0 +1,598 @@
+-- CART3R // FPS BOOST v14 (Volleyball Legends)
+-- Giữ: mặt sân (mọi loại sân, kể cả sân băng), lưới + cột, đường line, bảng tỉ số, banh, vòng xanh, nhân vật
+-- Ẩn: đồ trang trí, tường, trần, đèn, hiệu ứng nặng
+-- v14: hỗ trợ NHIỀU sân cùng lúc + nhận diện sàn theo cao độ / chất liệu / tên
+
+if not game:IsLoaded() then
+	game.Loaded:Wait()
+end
+
+local Players = game:GetService("Players")
+local Lighting = game:GetService("Lighting")
+local SoundService = game:GetService("SoundService")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+---------------------------------------------------------------------
+-- CẤU HÌNH
+---------------------------------------------------------------------
+local CONFIG = {
+	LOWER_QUALITY = true,            -- hạ Quality Level xuống thấp nhất
+	DISABLE_PARTICLES = true,        -- tắt ParticleEmitter / Trail / Beam (trừ banh + vòng xanh)
+	HIDE_EXTRA_GUI = true,           -- ẩn GUI không có nút / số / chữ (đặt false nếu mất HUD)
+	KEEP_FLOOR_LEVEL_EVERYWHERE = true, -- giữ mọi mặt sàn phẳng ở cùng cao độ với sân (an toàn cho nhiều sân)
+	BATCH_SIZE = 600,                -- số object xử lý mỗi frame lúc quét (chống đơ)
+	COURT_SEARCH_SECONDS = 15,       -- thời gian chờ tìm sân lúc khởi động
+	MAX_COURTS = 24,                 -- số sân / tấm sân tối đa ghi nhớ
+	DEBUG_PRINT = true,              -- in tên sân tìm được ra console
+}
+
+local SAFE_GUI_NAMES = {
+	Chat = true, BubbleChat = true, Backpack = true, PlayerList = true,
+	EmotesMenu = true, TopBarApp = true, TouchGui = true, ControlGui = true,
+}
+
+local BALL_WORDS = { ball = true, balls = true, volleyball = true }
+local RING_WORDS = {
+	ring = true, circle = true, impact = true, landing = true, zone = true,
+	target = true, indicator = true, mark = true, marker = true, hit = true, spike = true,
+}
+local SCORE_WORDS = { score = true, scores = true, scoreboard = true, timer = true, points = true }
+local NET_WORDS = { net = true, nets = true, pole = true, poles = true, post = true, posts = true }
+local FLOOR_WORDS = { court = true, floor = true, ice = true, rink = true, field = true, pitch = true, ground = true }
+local KEEP_GUI_WORDS = {
+	score = true, scores = true, timer = true, stamina = true, cooldown = true,
+	skill = true, power = true, combo = true, round = true, match = true, points = true,
+}
+local DECOR_WORDS = {
+	snow = true, snowman = true, snowball = true, gift = true, present = true, tree = true,
+	christmas = true, xmas = true, santa = true, ornament = true, wreath = true, candy = true,
+	cane = true, sleigh = true, reindeer = true, garland = true, stocking = true, decor = true,
+	decoration = true, bauble = true,
+}
+
+---------------------------------------------------------------------
+-- TIỆN ÍCH
+---------------------------------------------------------------------
+local tokenCache = {}
+local function getTokens(name)
+	local cached = tokenCache[name]
+	if cached then
+		return cached
+	end
+	local spaced = string.lower((string.gsub(name, "(%l)(%u)", "%1 %2")))
+	local tokens = {}
+	for word in string.gmatch(spaced, "%a+") do
+		tokens[word] = true
+	end
+	tokenCache[name] = tokens
+	return tokens
+end
+
+local function tokensHave(name, words)
+	local tokens = getTokens(name)
+	for w in pairs(words) do
+		if tokens[w] then
+			return true
+		end
+	end
+	return false
+end
+
+-- Kiểm tra tên của chính nó HOẶC của cha trực tiếp
+local function nameHas(inst, words)
+	if tokensHave(inst.Name, words) then
+		return true
+	end
+	local parent = inst.Parent
+	if parent and parent ~= workspace then
+		return tokensHave(parent.Name, words)
+	end
+	return false
+end
+
+local charCache = setmetatable({}, { __mode = "k" })
+local function isCharacterPart(inst)
+	local model = inst:FindFirstAncestorOfClass("Model")
+	while model do
+		if charCache[model] then
+			return true
+		end
+		if model:FindFirstChildOfClass("Humanoid") or Players:GetPlayerFromCharacter(model) then
+			charCache[model] = true
+			return true
+		end
+		model = model:FindFirstAncestorOfClass("Model")
+	end
+	return false
+end
+
+---------------------------------------------------------------------
+-- DANH SÁCH SÂN (nhiều sân)
+---------------------------------------------------------------------
+local courts = {}   -- { {part = BasePart, topY = number}, ... }
+local courtSet = {} -- [part] = entry
+
+local function addCourt(part, topY)
+	if courtSet[part] or #courts >= CONFIG.MAX_COURTS then
+		return false
+	end
+	local entry = { part = part, topY = topY }
+	courts[#courts + 1] = entry
+	courtSet[part] = entry
+	if CONFIG.DEBUG_PRINT then
+		print("[FPS Boost] + Court:", part:GetFullName(), part.ClassName, part.Material.Name, part.Size, "topY =", topY)
+	end
+	return true
+end
+
+local function pruneCourts()
+	for i = #courts, 1, -1 do
+		local c = courts[i]
+		if not c.part:IsDescendantOf(workspace) then
+			courtSet[c.part] = nil
+			table.remove(courts, i)
+		end
+	end
+end
+
+-- Trả về sân chứa vị trí này (nếu chưa có sân nào -> coi như hợp lệ để không ẩn nhầm)
+local function findCourtAt(pos, maxHeight, margin, minHeight)
+	if #courts == 0 then
+		return true
+	end
+	local m = margin or 0.46
+	local minH = minHeight or -1.5
+	for _, c in ipairs(courts) do
+		local p = c.part
+		local rel = p.CFrame:PointToObjectSpace(pos)
+		local h = pos.Y - c.topY
+		if math.abs(rel.X) <= p.Size.X * m and math.abs(rel.Z) <= p.Size.Z * m
+			and h >= minH and h <= maxHeight then
+			return c
+		end
+	end
+	return nil
+end
+
+local function isInsidePlayableCourt(pos, maxHeight, margin, minHeight)
+	return findCourtAt(pos, maxHeight, margin, minHeight) ~= nil
+end
+
+---------------------------------------------------------------------
+-- NHẬN DIỆN (giả định part KHÔNG phải nhân vật)
+---------------------------------------------------------------------
+local function isVolleyball(part)
+	if nameHas(part, BALL_WORDS) then
+		return true
+	end
+	if nameHas(part, DECOR_WORDS) then
+		return false
+	end
+
+	local s = part.Size
+	local isBallDims = (s.X >= 1.4 and s.X <= 5.5) and (s.Y >= 1.4 and s.Y <= 5.5) and (s.Z >= 1.4 and s.Z <= 5.5)
+	if not isBallDims then
+		return false
+	end
+
+	if not part.Anchored then
+		return true
+	end
+
+	-- Banh Anchored bay trên sân
+	local c = findCourtAt(part.Position, 45, 1.2)
+	if type(c) == "table" then
+		return (part.Position.Y - c.topY) > 2.5
+	end
+	return false
+end
+
+local function isGroundImpactRing(part)
+	if nameHas(part, RING_WORDS) and isInsidePlayableCourt(part.Position, 6, 1.3) then
+		return true
+	end
+
+	local s = part.Size
+	local d = { s.X, s.Y, s.Z }
+	table.sort(d)
+	local isThinDisc = d[1] <= 0.7 and (d[2] >= 1.5 and d[2] <= 14) and (d[3] >= 1.5 and d[3] <= 14)
+	return isThinDisc and isInsidePlayableCourt(part.Position, 3, 0.8)
+end
+
+local function hasScoreGui(part)
+	for _, child in ipairs(part:GetChildren()) do
+		if child:IsA("SurfaceGui") or child:IsA("BillboardGui") then
+			if nameHas(child, SCORE_WORDS) then
+				return true
+			end
+			for _, d in ipairs(child:GetDescendants()) do
+				if d:IsA("TextLabel") and (d.Text == "" or string.find(d.Text, "%d") or nameHas(d, SCORE_WORDS)) then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function isScoreboard(part)
+	return nameHas(part, SCORE_WORDS) or hasScoreGui(part)
+end
+
+-- Mặt sàn: phẳng, nằm sát cao độ của một sân nào đó
+local function isFloorLevelPart(part)
+	local s = part.Size
+	if s.Y >= 6 or #courts == 0 then
+		return false
+	end
+	local top = part.Position.Y + s.Y * 0.5
+	for _, c in ipairs(courts) do
+		if top <= c.topY + 1.0 and top >= c.topY - 6 then
+			if CONFIG.KEEP_FLOOR_LEVEL_EVERYWHERE then
+				return true
+			end
+			local p = c.part
+			local rel = p.CFrame:PointToObjectSpace(part.Position)
+			if math.abs(rel.X) <= p.Size.X * 1.2 and math.abs(rel.Z) <= p.Size.Z * 1.2 then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function shouldKeepPart(part)
+	if courtSet[part] then
+		return true
+	end
+	if isVolleyball(part) or isGroundImpactRing(part) or isScoreboard(part) then
+		return true
+	end
+
+	local s = part.Size
+
+	if part.Anchored then
+		-- Sàn băng / sân theo chất liệu hoặc tên của CHÍNH part đó
+		if s.X * s.Z >= 300 and (part.Material == Enum.Material.Ice or tokensHave(part.Name, FLOOR_WORDS)) then
+			return true
+		end
+
+		-- Mặt sàn, đường line, vạch, logo... nằm sát cao độ sân
+		if isFloorLevelPart(part) then
+			return true
+		end
+
+		-- Chưa biết sân nào: giữ mọi nền lớn để không mất sân
+		if #courts == 0 and s.X > 35 and s.Z > 35 and s.Y < 6 then
+			return true
+		end
+	end
+
+	-- Lưới & cột lưới
+	if nameHas(part, NET_WORDS) and isInsidePlayableCourt(part.Position, 15, 0.7) then
+		return true
+	end
+	if part.Anchored and isInsidePlayableCourt(part.Position, 13, 0.6) then
+		local isNet = (s.X > 18 or s.Z > 18) and s.Y >= 1.5 and s.Y <= 12 and (s.X <= 3 or s.Z <= 3)
+		local isPole = s.Y >= 4 and s.Y <= 13 and s.X <= 2.2 and s.Z <= 2.2
+		if isNet or isPole then
+			return true
+		end
+	end
+
+	return false
+end
+
+---------------------------------------------------------------------
+-- ẨN / HIỆN PART (lưu giá trị gốc để khôi phục khi nhận diện lại)
+---------------------------------------------------------------------
+local saved = setmetatable({}, { __mode = "k" })
+
+local function setHidden(part, hide)
+	if hide then
+		if saved[part] == nil then
+			saved[part] = part.Transparency
+		end
+		part.Transparency = 1
+	elseif saved[part] ~= nil then
+		part.Transparency = saved[part]
+		saved[part] = nil
+	end
+
+	for _, child in ipairs(part:GetChildren()) do
+		if child:IsA("Decal") or child:IsA("Texture") then
+			if hide then
+				if saved[child] == nil then
+					saved[child] = child.Transparency
+				end
+				child.Transparency = 1
+			elseif saved[child] ~= nil then
+				child.Transparency = saved[child]
+				saved[child] = nil
+			end
+		elseif child:IsA("SurfaceGui") or child:IsA("BillboardGui") then
+			if hide then
+				if saved[child] == nil then
+					saved[child] = child.Enabled
+				end
+				child.Enabled = false
+			elseif saved[child] ~= nil then
+				child.Enabled = saved[child]
+				saved[child] = nil
+			end
+		end
+	end
+end
+
+local function processPart(part)
+	if part:IsA("Terrain") or isCharacterPart(part) then
+		return
+	end
+	part.CastShadow = false
+
+	if shouldKeepPart(part) then
+		setHidden(part, false)
+		if courtSet[part] then
+			part.Material = Enum.Material.SmoothPlastic
+			part.Reflectance = 0
+		end
+		return
+	end
+	setHidden(part, true)
+end
+
+local function processEffects(inst)
+	local heavy = inst:IsA("Fire") or inst:IsA("Smoke") or inst:IsA("Sparkles")
+		or (CONFIG.DISABLE_PARTICLES and (inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam")))
+	local light = inst:IsA("PointLight") or inst:IsA("SpotLight") or inst:IsA("SurfaceLight")
+	if not (heavy or light) then
+		return
+	end
+
+	local p = inst.Parent
+	if p and p:IsA("Attachment") then
+		p = p.Parent
+	end
+	if p and p:IsA("BasePart") and not isCharacterPart(p) and (isVolleyball(p) or isGroundImpactRing(p)) then
+		return
+	end
+
+	inst.Enabled = false
+end
+
+---------------------------------------------------------------------
+-- PHÁT HIỆN SÂN: bắn tia xuống dưới chân TẤT CẢ người chơi
+---------------------------------------------------------------------
+local function getFloorHits()
+	local chars = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr.Character then
+			chars[#chars + 1] = plr.Character
+		end
+	end
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = chars
+
+	local hits = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		local char = plr.Character
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		if root then
+			local result = workspace:Raycast(root.Position, Vector3.new(0, -30, 0), params)
+			local hit = result and result.Instance
+			if hit and hit:IsA("BasePart") and not hit:IsA("Terrain")
+				and hit.Size.X * hit.Size.Z >= 600 and not isCharacterPart(hit) then
+				hits[#hits + 1] = { hit, result.Position.Y }
+			end
+		end
+	end
+	return hits
+end
+
+-- Trả về true nếu vừa phát hiện thêm sân mới
+local function discoverCourts()
+	pruneCourts()
+	local added = false
+	for _, h in ipairs(getFloorHits()) do
+		if addCourt(h[1], h[2]) then
+			added = true
+			processPart(h[1]) -- hiện mặt sân ngay lập tức, không chờ quét lại
+		end
+	end
+	return added
+end
+
+-- Dự phòng: khối phẳng lớn nhất
+local function findLargestFlatPart()
+	local best, maxArea = nil, 0
+	for _, obj in ipairs(workspace:GetDescendants()) do
+		if obj:IsA("BasePart") and not obj:IsA("Terrain") and obj.Anchored and obj.Size.Y < 6 then
+			local area = obj.Size.X * obj.Size.Z
+			if area > 1500 and area > maxArea then
+				maxArea = area
+				best = obj
+			end
+		end
+	end
+	return best
+end
+
+---------------------------------------------------------------------
+-- ÁNH SÁNG + CÀI ĐẶT ĐỒ HỌA
+---------------------------------------------------------------------
+local function disableEffect(child)
+	if child:IsA("PostEffect") then
+		child.Enabled = false
+	elseif child:IsA("Atmosphere") then
+		child.Density = 0
+		child.Haze = 0
+		child.Glare = 0
+	end
+end
+
+local function optimizeLighting()
+	Lighting.GlobalShadows = false
+	Lighting.EnvironmentSpecularScale = 0
+	Lighting.EnvironmentDiffuseScale = 0.6
+	Lighting.Brightness = 3.2
+	Lighting.Ambient = Color3.fromRGB(185, 185, 185)
+	Lighting.OutdoorAmbient = Color3.fromRGB(200, 200, 200)
+	Lighting.ClockTime = 14
+	Lighting.FogEnd = 9e9
+
+	for _, child in ipairs(Lighting:GetChildren()) do
+		disableEffect(child)
+	end
+	Lighting.ChildAdded:Connect(disableEffect)
+end
+
+local function optimizeSettings()
+	if CONFIG.LOWER_QUALITY then
+		pcall(function()
+			settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+		end)
+	end
+	pcall(function()
+		SoundService.AmbientReverb = Enum.ReverbType.NoReverb
+	end)
+
+	local terrain = workspace:FindFirstChildOfClass("Terrain")
+	if terrain then
+		pcall(function()
+			terrain.WaterWaveSize = 0
+			terrain.WaterWaveSpeed = 0
+			terrain.WaterReflectance = 0
+			terrain.WaterTransparency = 1
+		end)
+		pcall(function()
+			sethiddenproperty(terrain, "Decoration", false)
+		end)
+		local clouds = terrain:FindFirstChildOfClass("Clouds")
+		if clouds then
+			clouds.Enabled = false
+		end
+	end
+end
+
+---------------------------------------------------------------------
+-- GUI
+---------------------------------------------------------------------
+local function optimizeGui(gui)
+	if not CONFIG.HIDE_EXTRA_GUI then
+		return
+	end
+	if not gui:IsA("ScreenGui") or SAFE_GUI_NAMES[gui.Name] or nameHas(gui, KEEP_GUI_WORDS) then
+		return
+	end
+	for _, desc in ipairs(gui:GetDescendants()) do
+		if desc:IsA("ImageButton") or desc:IsA("TextButton") then
+			return
+		end
+		if desc:IsA("TextLabel") and (string.find(desc.Text, "%d") or nameHas(desc, KEEP_GUI_WORDS)) then
+			return
+		end
+	end
+	gui.Enabled = false
+end
+
+---------------------------------------------------------------------
+-- QUÉT WORKSPACE (yêu cầu quét lại không bao giờ bị bỏ sót)
+---------------------------------------------------------------------
+local scanning = false
+local rescanRequested = false
+
+local function scanWorkspace()
+	rescanRequested = true
+	if scanning then
+		return
+	end
+	scanning = true
+	while rescanRequested do
+		rescanRequested = false
+		local count = 0
+		for _, obj in ipairs(workspace:GetDescendants()) do
+			processEffects(obj)
+			if obj:IsA("BasePart") then
+				processPart(obj)
+			end
+			count += 1
+			if count % CONFIG.BATCH_SIZE == 0 then
+				task.wait()
+			end
+		end
+	end
+	scanning = false
+end
+
+---------------------------------------------------------------------
+-- KHỞI CHẠY
+---------------------------------------------------------------------
+optimizeLighting()
+optimizeSettings()
+
+-- Tìm sân: ưu tiên raycast dưới chân người chơi; sau 5 giây chưa có thì dùng khối phẳng lớn nhất
+local waited = 0
+while #courts == 0 and waited < CONFIG.COURT_SEARCH_SECONDS do
+	discoverCourts()
+	if #courts == 0 and waited >= 5 then
+		local part = findLargestFlatPart()
+		if part then
+			addCourt(part, part.Position.Y + part.Size.Y * 0.5)
+		end
+	end
+	if #courts == 0 then
+		task.wait(0.5)
+		waited += 0.5
+	end
+end
+
+-- Theo dõi object mới (banh mới, vòng xanh, skin, bảng điểm...)
+workspace.DescendantAdded:Connect(function(desc)
+	task.defer(function()
+		if not desc.Parent then
+			return
+		end
+		processEffects(desc)
+
+		if desc:IsA("BasePart") then
+			processPart(desc)
+		elseif desc:IsA("Decal") or desc:IsA("Texture") or desc:IsA("SurfaceGui") or desc:IsA("BillboardGui") then
+			local p = desc.Parent
+			if p and p:IsA("BasePart") then
+				processPart(p)
+			end
+		elseif desc:IsA("TextLabel") then
+			local gui = desc:FindFirstAncestorWhichIsA("SurfaceGui") or desc:FindFirstAncestorWhichIsA("BillboardGui")
+			local p = gui and gui.Parent
+			if p and p:IsA("BasePart") then
+				processPart(p)
+			end
+		end
+	end)
+end)
+
+task.spawn(scanWorkspace)
+
+-- Mỗi 0.5 giây: phát hiện thêm sân mới (mình hoặc người khác bước vào) rồi quét lại
+task.spawn(function()
+	while true do
+		task.wait(0.5)
+		if discoverCourts() then
+			task.spawn(scanWorkspace)
+		end
+	end
+end)
+
+for _, gui in ipairs(playerGui:GetChildren()) do
+	optimizeGui(gui)
+end
+playerGui.ChildAdded:Connect(function(gui)
+	task.delay(1, function()
+		if gui.Parent then
+			optimizeGui(gui)
+		end
+	end)
+end)
